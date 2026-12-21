@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         威软音乐下载神器
 // @namespace    https://github.com/weiruankeji2025
-// @version      1.4.0
+// @version      1.4.1
 // @description  全网音乐免费下载神器 - 支持网易云音乐、QQ音乐、酷狗音乐、酷我音乐、咪咕音乐等主流平台，一键下载最高音质音乐
 // @author       威软科技
 // @match        *://music.163.com/*
@@ -25,6 +25,7 @@
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_notification
+// @grant        GM_registerMenuCommand
 // @grant        unsafeWindow
 // @connect      *
 // @run-at       document-start
@@ -37,7 +38,7 @@
     // ==================== 配置 ====================
     const CONFIG = {
         name: '威软音乐下载神器',
-        version: '1.4.0',
+        version: '1.4.1',
         author: '威软科技',
         debugMode: true
     };
@@ -48,6 +49,78 @@
     // 存储捕获到的音频URL
     let capturedAudioUrls = [];
     let currentSongInfo = null;
+
+    // ==================== 纯解析函数（tests/parsers.test.js 覆盖） ====================
+    // __PARSERS_START__
+    const Parsers = {
+        // paugram 现返回扁平结构 {id,title,artist,album,cover,link,...}；
+        // 兼容旧结构 {data:[{url}]} / {data:{url}}，取不到返回 null。
+        parsePaugramUrl: (data) => {
+            if (!data || typeof data !== 'object') return null;
+            const candidates = [
+                data.link,
+                data.url,
+                Array.isArray(data.data) ? (data.data[0] && (data.data[0].link || data.data[0].url)) : null,
+                (!Array.isArray(data.data) && data.data) ? (data.data.link || data.data.url) : null
+            ];
+            for (const c of candidates) {
+                if (typeof c === 'string' && /^https?:\/\//.test(c)) return c;
+            }
+            return null;
+        },
+
+        // QQ 现字段 name/title、album.name/album.mid；兼容旧 songname/albumname/albummid。
+        parseQQSong: (song, songMid) => {
+            const s = song || {};
+            const albumMid = (s.album && s.album.mid) || s.albummid || '';
+            const artist = Array.isArray(s.singer)
+                ? s.singer.map(x => x && (x.name || x.title)).filter(Boolean).join('/')
+                : '';
+            return {
+                id: songMid,
+                mid: songMid,
+                name: s.name || s.title || s.songname || '未知歌曲',
+                artist: artist || '未知歌手',
+                album: (s.album && (s.album.name || s.album.title)) || s.albumname || '',
+                cover: albumMid ? `https://y.qq.com/music/photo_new/T002R300x300M000${albumMid}.jpg` : '',
+                platform: 'qq'
+            };
+        },
+
+        // 从 document.cookie 字符串里取某个 cookie 值，取不到返回 ''。
+        getCookieValue: (cookieString, name) => {
+            if (!cookieString || !name) return '';
+            for (const part of String(cookieString).split(';')) {
+                const eq = part.indexOf('=');
+                if (eq === -1) continue;
+                if (part.slice(0, eq).trim() === name) {
+                    const v = part.slice(eq + 1).trim();
+                    try { return decodeURIComponent(v); } catch (e) { return v; }
+                }
+            }
+            return '';
+        },
+
+        // 酷我 token：优先页面现取（当前 kuwo.cn 页面 cookie），其次用户自填
+        // （油猴菜单「设置酷我 kw_token」存入 GM 存储），都没有则留空。
+        // 绝不在代码里写死任何 token。
+        getKuwoToken: () => {
+            try {
+                if (typeof document !== 'undefined' && document.cookie) {
+                    const fromPage = Parsers.getCookieValue(document.cookie, 'kw_token');
+                    if (fromPage) return fromPage;
+                }
+            } catch (e) {}
+            try {
+                if (typeof GM_getValue === 'function') {
+                    const saved = GM_getValue('kw_token', '');
+                    if (saved) return String(saved).trim();
+                }
+            } catch (e) {}
+            return '';
+        }
+    };
+    // __PARSERS_END__
 
     // ==================== 样式 ====================
     const STYLES = `
@@ -940,27 +1013,23 @@
                     format: 'MP3'
                 });
 
-                // 方法2: 尝试其他API
+                // 方法2: paugram 兜底（现返回扁平结构，链接在顶层 link 字段）
+                // 注：原 autumnfish 兜底接口已 404（2026-12-21 实测），已移除。
                 try {
-                    const apis = [
-                        `https://api.paugram.com/netease/?id=${songInfo.id}`,
-                        `https://autumnfish.cn/song/url?id=${songInfo.id}`,
-                    ];
-
-                    for (const api of apis) {
-                        try {
-                            const data = await Utils.request({ url: api });
-                            if (data && data.data && data.data[0] && data.data[0].url) {
-                                urls.push({
-                                    url: data.data[0].url,
-                                    quality: '高音质',
-                                    format: 'MP3'
-                                });
-                                break;
-                            }
-                        } catch (e) {}
+                    const data = await Utils.request({
+                        url: `https://api.paugram.com/netease/?id=${songInfo.id}`
+                    });
+                    const link = Parsers.parsePaugramUrl(data);
+                    if (link && !urls.some(u => u.url === link)) {
+                        urls.push({
+                            url: link,
+                            quality: '高音质',
+                            format: 'MP3'
+                        });
                     }
-                } catch (e) {}
+                } catch (e) {
+                    Utils.log('paugram 兜底获取失败', e);
+                }
 
                 return urls;
             }
@@ -989,16 +1058,8 @@
                     });
 
                     if (detail && detail.data && detail.data[0]) {
-                        const song = detail.data[0];
-                        return {
-                            id: songMid,
-                            mid: songMid,
-                            name: song.songname,
-                            artist: song.singer.map(s => s.name).join('/'),
-                            album: song.albumname,
-                            cover: `https://y.qq.com/music/photo_new/T002R300x300M000${song.albummid}.jpg`,
-                            platform: 'qq'
-                        };
+                        // 现字段 name/title、album.name/album.mid，兼容旧 songname/albumname/albummid
+                        return Parsers.parseQQSong(detail.data[0], songMid);
                     }
                 } catch (e) {
                     Utils.log('获取QQ音乐详情失败', e);
@@ -1119,15 +1180,26 @@
                 const urls = [];
 
                 try {
-                    // 酷我API
+                    // 酷我API。token 页面现取或用户自填（见 Parsers.getKuwoToken），
+                    // 没有就留空发送——绝不写死。注：2026-12-21 无有效 token 实测
+                    // 接口返回 success:false「The request is illegal!」，此路径
+                    // 未验证可用，主要靠播放捕获（见 README 平台状态）。
+                    const kwToken = Parsers.getKuwoToken();
+                    const headers = { 'Referer': 'https://www.kuwo.cn/' };
+                    if (kwToken) {
+                        headers['csrf'] = kwToken;
+                        headers['Cookie'] = `kw_token=${kwToken}`;
+                    } else {
+                        Utils.log('酷我：未取到 kw_token（页面 cookie 无、用户未自填），留空请求');
+                    }
                     const response = await Utils.request({
                         url: `https://www.kuwo.cn/api/v1/www/music/playUrl?mid=${songInfo.id}&type=convert_url3&br=320kmp3`,
-                        headers: {
-                            'Referer': 'https://www.kuwo.cn/',
-                            'Cookie': 'kw_token=xxx'
-                        }
+                        headers
                     });
 
+                    if (response && response.success === false) {
+                        Utils.log('酷我接口拒绝请求', response.message || '');
+                    }
                     if (response && response.data && response.data.url) {
                         urls.push({
                             url: response.data.url,
@@ -1171,7 +1243,8 @@
             }
         },
 
-        // 喜马拉雅
+        // 喜马拉雅（注：revision/play 接口 2026-12-21 抽测返回 404/超时，
+        // 是否改版未核实，此 API 路径未验证可用；失败时靠播放捕获，见 README）
         ximalaya: {
             getSongInfo: async () => {
                 const url = location.href;
@@ -1573,6 +1646,20 @@
         AudioCapture.hookCreateObjectURL();
         AudioCapture.hookAudioContext();
         Utils.log('所有网络Hook已注入到realWindow');
+
+        // 酷我 token 用户自填入口（可选）：存入油猴本地存储，留空清除。
+        // 页面 cookie 里能现取到时优先用页面现取的，此处填的只作兜底。
+        try {
+            if (typeof GM_registerMenuCommand === 'function') {
+                GM_registerMenuCommand('设置酷我 kw_token（可选）', () => {
+                    const current = (typeof GM_getValue === 'function') ? GM_getValue('kw_token', '') : '';
+                    const input = prompt('填入你自己酷我页面 cookie 里的 kw_token（留空清除）：', current || '');
+                    if (input === null) return;
+                    if (typeof GM_setValue === 'function') GM_setValue('kw_token', input.trim());
+                    Utils.toast(input.trim() ? 'kw_token 已保存（仅存本地）' : 'kw_token 已清除');
+                });
+            }
+        } catch (e) {}
 
         // 等待DOM加载后初始化UI
         const initUI = () => {
