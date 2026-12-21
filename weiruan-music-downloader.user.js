@@ -29,7 +29,7 @@
 // @grant        unsafeWindow
 // @connect      *
 // @run-at       document-start
-// @license      MIT
+// @license      GPL-3.0
 // ==/UserScript==
 
 (function() {
