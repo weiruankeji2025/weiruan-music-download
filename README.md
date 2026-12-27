@@ -1,3 +1,5 @@
+**[中文](README.md) | [English](README.en.md)**
+
 # 威软音乐下载神器
 
 [![GitHub stars](https://img.shields.io/github/stars/weiruankeji2025/weiruan-music-download)](https://github.com/weiruankeji2025/weiruan-music-download)
